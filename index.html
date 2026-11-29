@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="港股强度">
+    <meta name="theme-color" content="#007aff">
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+    <link rel="icon" type="image/png" href="icons/icon-192.png">
+    <link rel="icon" type="image/svg+xml" href="icons/icon-512.svg">
+    <title>港股强度</title>
+    <link rel="stylesheet" href="css/remixicon.css">
+    <link rel="stylesheet" href="css/variables.css">
+    <link rel="stylesheet" href="css/base.css">
+    <link rel="stylesheet" href="css/components.css">
+    <link rel="stylesheet" href="css/settings.css">
+    <link rel="stylesheet" href="css/stock.css">
+</head>
+<body>
+    <div id="app-shell">
+        <div id="pages-container">
+            <div id="page-today" class="page page-tab active">
+                <div class="page-header">
+                    <span class="page-title">港股强度</span>
+                    <div class="header-actions">
+                        <span class="header-clock" id="header-clock">--:--:--</span>
+                        <button id="btn-refresh" class="icon-btn" title="刷新"><i class="ri-refresh-line"></i></button>
+                    </div>
+                </div>
+                <div class="page-content today-content">
+                    <div class="session-bar">
+                        <span class="session-dot" id="session-dot"></span>
+                        <span class="session-label" id="session-label">正在判断交易时段…</span>
+                        <span class="session-extra" id="session-extra"></span>
+                    </div>
+
+                    <div class="signal-card">
+                        <div class="signal-level" id="signal-level">加载中</div>
+                        <div class="signal-score-row">
+                            <span class="signal-score" id="signal-score">--</span>
+                            <span class="signal-score-unit">/ 100</span>
+                        </div>
+                        <div class="signal-bar">
+                            <div class="signal-bar-fill" id="signal-bar-fill"></div>
+                            <div class="signal-bar-marker" id="signal-bar-marker"></div>
+                        </div>
+                        <div class="signal-scale">
+                            <span>弱</span><span>中性</span><span>强</span>
+                        </div>
+                        <div class="signal-verdict" id="signal-verdict">正在获取行情数据…</div>
+                        <div class="signal-action" id="signal-action"></div>
+                    </div>
+
+                    <div class="alert-card hidden" id="alert-card">
+                        <div class="alert-title" id="alert-title"></div>
+                        <div class="alert-desc" id="alert-desc"></div>
+                    </div>
+
+                    <div class="section-block">
+                        <div class="section-head">主要理由</div>
+                        <div class="reason-list" id="reason-list"></div>
+                    </div>
+
+                    <div class="index-grid" id="index-grid"></div>
+
+                    <div class="section-block">
+                        <div class="section-head">
+                            <span>行业强弱</span>
+                            <button class="link-btn" id="btn-goto-industry">详情</button>
+                        </div>
+                        <div class="sector-list" id="sector-list"></div>
+                    </div>
+
+                    <div class="metric-grid" id="metric-grid"></div>
+
+                    <div class="disclaimer">数据来自公开行情接口，可能存在延迟，仅供参考，不构成投资建议。</div>
+                </div>
+            </div>
+            <div id="page-industry" class="page page-tab">
+                <div class="page-header">
+                    <span class="page-title">行业强弱</span>
+                    <div class="header-actions">
+                        <span class="header-clock" id="header-clock-industry">--:--:--</span>
+                        <button id="btn-refresh-industry" class="icon-btn" title="刷新"><i class="ri-refresh-line"></i></button>
+                    </div>
+                </div>
+                <div class="page-content industry-content">
+                    <div class="industry-hint">点击行业卡片展开成分股。行业涨幅取成分股中位数，避免单只暴涨拉偏。</div>
+                    <div class="industry-list" id="industry-list"></div>
+                </div>
+            </div>
+
+            <div id="page-watch" class="page page-tab">
+                <div class="page-header">
+                    <span class="page-title">自选</span>
+                    <div class="header-actions">
+                        <button id="btn-watch-add" class="icon-btn" title="添加自选"><i class="ri-add-line"></i></button>
+                    </div>
+                </div>
+                <div class="page-content watch-content">
+                    <div class="watch-list" id="watch-list"></div>
+                </div>
+            </div>
+
+            <div id="page-settings" class="page page-tab">
+                <div class="page-header">
+                    <span class="page-title">设置</span>
+                    <div class="header-actions">
+                        <button id="btn-page-refresh" class="icon-btn" title="刷新页面"><i class="ri-refresh-line"></i></button>
+                    </div>
+                </div>
+                <div class="page-content settings-content">
+                    <div class="settings-section">
+                        <div class="settings-section-title">主题</div>
+                        <div class="settings-item settings-item--stack">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">界面配色</div>
+                                <div class="settings-item-desc">切换后立即生效并记住选择</div>
+                            </div>
+                            <div class="theme-selector">
+                                <button class="theme-btn" data-theme="light"><i class="ri-sun-line"></i> 浅色</button>
+                                <button class="theme-btn" data-theme="dark"><i class="ri-moon-line"></i> 深色</button>
+                                <button class="theme-btn" data-theme="green"><i class="ri-leaf-line"></i> 淡绿</button>
+                                <button class="theme-btn" data-theme="pink"><i class="ri-flower-line"></i> 淡粉</button>
+                                <button class="theme-btn" data-theme="cyan"><i class="ri-drop-line"></i> 淡青</button>
+                                <button class="theme-btn" data-theme="purple"><i class="ri-violet-line"></i> 蓝紫</button>
+                                <button class="theme-btn" data-theme="darkblue"><i class="ri-contrast-2-line"></i> 深蓝紫</button>
+                                <button class="theme-btn" data-theme="parchment"><i class="ri-archive-line"></i> 羊皮卷</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="settings-section">
+                        <div class="settings-section-title">刷新</div>
+                        <div class="settings-item settings-item--stack">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">刷新间隔</div>
+                                <div class="settings-item-desc">交易时段内的自动刷新频率</div>
+                            </div>
+                            <div class="theme-selector" id="interval-selector">
+                                <button class="theme-btn" data-interval="5">5 秒</button>
+                                <button class="theme-btn" data-interval="10">10 秒</button>
+                                <button class="theme-btn" data-interval="30">30 秒</button>
+                                <button class="theme-btn" data-interval="60">60 秒</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="settings-section">
+                        <div class="settings-section-title">交易日状态</div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">今日半日市</div>
+                                <div class="settings-item-desc">12:00 提前收市，如平安夜、除夕</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="toggle-halfday">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">今日休市</div>
+                                <div class="settings-item-desc">台风、黑雨等临时停市时手动开启</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="toggle-stopped">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="settings-section">
+                        <div class="settings-section-title">数据</div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">行情源</div>
+                                <div class="settings-item-desc">腾讯行情，脚本注入，无需后端</div>
+                            </div>
+                            <span class="connection-status" id="source-status">未连接</span>
+                        </div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">最近更新</div>
+                                <div class="settings-item-desc" id="last-update-desc">—</div>
+                            </div>
+                        </div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">量能基线</div>
+                                <div class="settings-item-desc" id="baseline-desc">正在统计…</div>
+                            </div>
+                            <button id="btn-baseline-clear" class="btn btn-secondary">重置</button>
+                        </div>
+                    </div>
+
+                    <div class="settings-section">
+                        <div class="settings-section-title">关于</div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">港股强度</div>
+                                <div class="settings-item-desc">纯静态本地应用，无后端，不构成投资建议</div>
+                            </div>
+                        </div>
+                        <div class="settings-item">
+                            <div class="settings-item-left">
+                                <div class="settings-item-label">重新加载资源</div>
+                                <div class="settings-item-desc">强制拉取最新代码，不影响设置与自选</div>
+                            </div>
+                            <button id="btn-cache-clear" class="btn btn-secondary">重载</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="bottom-nav" id="bottom-nav">
+            <button class="nav-item active" data-page="today"><span class="nav-icon"><i class="ri-pulse-line"></i></span><span class="nav-label">今日</span></button>
+            <button class="nav-item" data-page="industry"><span class="nav-icon"><i class="ri-bar-chart-2-line"></i></span><span class="nav-label">行业</span></button>
+            <button class="nav-item" data-page="watch"><span class="nav-icon"><i class="ri-star-line"></i></span><span class="nav-label">自选</span></button>
+            <button class="nav-item" data-page="settings"><span class="nav-icon"><i class="ri-settings-3-line"></i></span><span class="nav-label">设置</span></button>
+        </div>
+    </div>
+
+    <div id="toast-container"></div>
+
+    <div id="confirm-modal" class="modal-overlay hidden">
+        <div class="modal-content">
+            <div class="modal-title" id="confirm-title"></div>
+            <div class="modal-message" id="confirm-message"></div>
+            <div class="modal-actions">
+                <button id="confirm-cancel" class="btn btn-secondary">取消</button>
+                <button id="confirm-ok" class="btn btn-primary">确定</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="input-modal" class="modal-overlay hidden">
+        <div class="modal-content">
+            <div class="modal-title" id="input-modal-title">添加自选</div>
+            <input type="text" id="input-modal-field" class="form-input" placeholder="输入港股代码，如 00700" autocomplete="off">
+            <div class="modal-message" id="input-modal-hint">支持 5 位数字代码，自动补 hk 前缀</div>
+            <div class="modal-actions">
+                <button id="input-modal-cancel" class="btn btn-secondary">取消</button>
+                <button id="input-modal-ok" class="btn btn-primary">添加</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="js/store.js"></script>
+    <script src="js/baskets.js"></script>
+    <script src="js/quote.js"></script>
+    <script src="js/score.js"></script>
+    <script src="js/ui.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>
