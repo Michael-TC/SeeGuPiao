@@ -1,7 +1,7 @@
 {
-    "name": "港股强度",
-    "short_name": "港股强度",
-    "description": "港股日内强弱信号灯 · 强弱打分、行业排序、做T决策提示",
+    "name": "三地强度",
+    "short_name": "三地强度",
+    "description": "港股 / A股 / 美股 日内强弱信号灯 · 强弱打分、行业排序、三地对比",
     "start_url": "./index.html",
     "display": "standalone",
     "background_color": "#ffffff",

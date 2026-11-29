@@ -59,16 +59,18 @@ const Store = (function () {
 
     function addWatch(code) {
         const list = getWatchlist().slice();
-        const normalized = String(code).trim().toLowerCase();
+        const normalized = String(code || '').trim();
         if (!normalized) return false;
-        if (list.indexOf(normalized) !== -1) return false;
+        const lower = normalized.toLowerCase();
+        if (list.some(function (c) { return String(c).toLowerCase() === lower; })) return false;
         list.push(normalized);
         set('watchlist', list);
         return true;
     }
 
     function removeWatch(code) {
-        const list = getWatchlist().filter(function (c) { return c !== code; });
+        const lower = String(code || '').toLowerCase();
+        const list = getWatchlist().filter(function (c) { return String(c).toLowerCase() !== lower; });
         set('watchlist', list);
         return list;
     }

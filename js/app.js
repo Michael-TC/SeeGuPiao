@@ -1,10 +1,19 @@
 const App = (function () {
     let settings = {};
     let latestQuotes = null;
-    let latestResult = null;
+    let latestMarkets = {};
+    let latestOverall = null;
     let pollTimer = null;
     let clockTimer = null;
     let isFetching = false;
+    let lastFetchAt = '';
+    let todayMarket = 'hk';
+    let perfMarket = 'hk';
+    let selectedDate = '';
+    let histRows = {};
+    let histDates = {};
+    let histLoading = false;
+    let nameCache = {};
 
     function loadSettings() {
         settings = {
@@ -20,95 +29,470 @@ const App = (function () {
         Store.set(key, value);
     }
 
+    function histCutoff(marketId, date) {
+        const actual = histDates[marketId] || date;
+        return { text: '数据截止 ' + actual + ' 收盘', stale: false, date: actual, hhmm: '', zone: null, local: '' };
+    }
+
+    function histSession(marketId, date) {
+        const actual = histDates[marketId] || date;
+        return { phase: 'closed', label: '已收盘', active: false, note: actual + '（所选日期）' };
+    }
+
+    function isHistMode() {
+        return !!selectedDate;
+    }
+
+    function marketCutoffs(quotes) {
+        return Baskets.MARKETS.map(function (m) {
+            return { name: m.name, cutoff: Session.dataCutoff(quotes, m.id, Session.evaluate(m.id, settings)) };
+        });
+    }
+
+    function homeStatus() {
+        if (isHistMode()) {
+            return {
+                active: false,
+                label: '历史数据',
+                note: selectedDate + ' 收盘',
+                cutoffs: Baskets.MARKETS.map(function (m) {
+                    return { name: m.name, cutoff: histCutoff(m.id, selectedDate) };
+                }),
+                fetchAt: lastFetchAt
+            };
+        }
+        const states = Baskets.MARKETS.map(function (m) {
+            return { name: m.name, s: Session.evaluate(m.id, settings) };
+        });
+        const active = states.filter(function (x) { return x.s.active; });
+        let label, note;
+        if (active.length === states.length) {
+            label = '全部交易中';
+            note = states.map(function (x) { return x.name; }).join('、');
+        } else if (!active.length) {
+            label = '全部休市';
+            note = '当前无交易时段';
+        } else {
+            label = active.length + ' 个市场交易中';
+            note = active.map(function (x) { return x.name; }).join('、');
+        }
+        const cutoffs = marketCutoffs(latestQuotes || {});
+        return {
+            active: active.length > 0,
+            label: label,
+            note: note,
+            cutoffs: cutoffs,
+            fetchAt: lastFetchAt
+        };
+    }
+
     function collectCodes() {
         const codes = Baskets.allCodes().slice();
-        Baskets.INDEXES.forEach(function (i) {
-            if (codes.indexOf(i.code) === -1) codes.push(i.code);
-        });
         Store.getWatchlist().forEach(function (c) {
-            if (codes.indexOf(c) === -1) codes.push(c);
+            const norm = normalizeCode(c) || c;
+            if (codes.indexOf(norm) === -1) codes.push(norm);
         });
         return codes;
     }
 
+    function payloadOf(marketId) {
+        if (isHistMode()) {
+            return {
+                result: latestMarkets[marketId] || null,
+                quotes: latestQuotes || {},
+                session: histSession(marketId, selectedDate),
+                cutoff: histCutoff(marketId, selectedDate),
+                fetchAt: lastFetchAt
+            };
+        }
+        return {
+            result: latestMarkets[marketId] || null,
+            quotes: latestQuotes || {},
+            session: Session.evaluate(marketId, settings),
+            cutoff: Session.dataCutoff(latestQuotes, marketId, Session.evaluate(marketId, settings)),
+            fetchAt: lastFetchAt
+        };
+    }
+
+    function renderAll() {
+        UI.renderHomeStatus(homeStatus());
+        UI.renderHome(latestOverall, latestMarkets);
+        UI.renderToday(todayMarket, payloadOf(todayMarket));
+        UI.renderPerf(perfMarket, payloadOf(perfMarket));
+        UI.renderWatchlist(Store.getWatchlist(), latestQuotes);
+    }
+
+    function cacheNames(quotes) {
+        Object.keys(quotes || {}).forEach(function (code) {
+            const q = quotes[code];
+            if (q && q.name && q.name !== code) nameCache[code] = q.name;
+        });
+    }
+
+    function applyNames(quotes) {
+        Object.keys(quotes || {}).forEach(function (code) {
+            if (nameCache[code]) quotes[code].name = nameCache[code];
+        });
+    }
+
+    function toNum(v) {
+        const n = parseFloat(v);
+        return isFinite(n) ? n : 0;
+    }
+
+    function todayStr() {
+        return Session.todayKey('cn');
+    }
+
+    function dateLabel(date) {
+        if (!date || date === todayStr()) return '今天';
+        return String(date).slice(5);
+    }
+
+    function cacheCovers(code, date) {
+        const rows = histRows[code];
+        if (!rows || !rows.length) return false;
+        const last = String(rows[rows.length - 1][0] || '').slice(0, 10);
+        if (!last || last < date) return false;
+        return Quote.findIndexByDate(rows, date) >= 0;
+    }
+
+    function buildHistMap(codes, date) {
+        const map = {};
+        codes.forEach(function (code) {
+            const rows = histRows[code];
+            if (!rows) return;
+            const idx = Quote.findIndexByDate(rows, date);
+            if (idx >= 0) map[code] = { rows: rows, index: idx };
+        });
+        return map;
+    }
+
+    function fetchHistForDate(codes, date) {
+        const days = Math.floor((Date.parse(todayStr()) - Date.parse(date)) / 86400000);
+        const count = days > 150 ? 640 : 140;
+        const need = codes.filter(function (code) { return !cacheCovers(code, date); });
+        const first = need.length ? Quote.fetchHistories(need, count).then(function (got) {
+            need.forEach(function (code) {
+                const rows = got[code];
+                if (rows && rows.length) histRows[code] = rows;
+            });
+        }) : Promise.resolve();
+
+        return first.then(function () {
+            const still = codes.filter(function (code) { return !cacheCovers(code, date); });
+            if (!still.length || count >= 640) return buildHistMap(codes, date);
+            return Quote.fetchHistories(still, 640).then(function (got) {
+                still.forEach(function (code) {
+                    const rows = got[code];
+                    if (rows && rows.length) histRows[code] = rows;
+                });
+                return buildHistMap(codes, date);
+            });
+        });
+    }
+
+    function buildHistVolumes(map) {
+        const out = {};
+        Baskets.MARKETS.forEach(function (m) {
+            let total = 0;
+            let base = 0;
+            let counted = 0;
+            m.sectors.forEach(function (s) {
+                s.members.forEach(function (code) {
+                    const e = map[code];
+                    if (!e) return;
+                    const row = e.rows[e.index];
+                    if (!row) return;
+                    const cur = toNum(row[2]) * toNum(row[5]);
+                    if (cur <= 0) return;
+                    let sum = 0;
+                    let n = 0;
+                    for (let k = Math.max(0, e.index - 5); k < e.index; k++) {
+                        const pr = e.rows[k];
+                        if (!pr) continue;
+                        sum += toNum(pr[2]) * toNum(pr[5]);
+                        n++;
+                    }
+                    if (n < 3 || sum <= 0) return;
+                    total += cur;
+                    base += sum / n;
+                    counted++;
+                });
+            });
+            out[m.id] = (counted >= 5 && total > 0 && base > 0) ? (total / base) : null;
+        });
+        return out;
+    }
+
+    function resolvedDates(quotes, fallback) {
+        const out = {};
+        Baskets.MARKETS.forEach(function (m) {
+            let d = '';
+            Baskets.marketCodes(m.id).forEach(function (c) {
+                const q = quotes[c];
+                if (q && q.time) {
+                    const ds = String(q.time).slice(0, 10);
+                    if (ds > d) d = ds;
+                }
+            });
+            out[m.id] = d || fallback;
+        });
+        return out;
+    }
+
+    function loadHistory(date, silent) {
+        if (histLoading) return;
+        const prevDate = selectedDate;
+        histLoading = true;
+        selectedDate = date;
+        UI.renderDateButtons(dateLabel(date), true);
+        ['btn-refresh-home', 'btn-refresh-today', 'btn-refresh-perf'].forEach(function (id) {
+            const b = UI.$(id);
+            if (b) b.querySelector('i').className = 'ri-loader-4-line spinning';
+        });
+        if (!silent) UI.toast('正在加载 ' + date + ' 数据…', 'info');
+
+        let retried = false;
+        const codes = collectCodes();
+        fetchHistForDate(codes, date)
+            .then(function (map) {
+                const quotes = {};
+                Object.keys(map).forEach(function (code) {
+                    const e = map[code];
+                    const q = Quote.historyToQuote(code, e.rows, e.index);
+                    if (q) quotes[code] = q;
+                });
+                if (!Object.keys(quotes).length) throw new Error('no history');
+
+                applyNames(quotes);
+                const vols = buildHistVolumes(map);
+                histDates = resolvedDates(quotes, date);
+                latestQuotes = quotes;
+                const computed = Score.computeAll(quotes, null, vols);
+                latestMarkets = computed.markets;
+                latestOverall = computed.overall;
+                lastFetchAt = Session.fetchText(Date.now());
+                renderAll();
+                UI.setClocksVisible(false);
+                UI.setSourceStatus(true, '历史数据');
+                UI.setLastUpdate(lastFetchAt);
+                UI.toast('已切换到 ' + date + ' 数据', 'success');
+            })
+            .catch(function () {
+                if (prevDate) {
+                    retried = true;
+                    histLoading = false;
+                    selectedDate = '';
+                    loadHistory(prevDate, true);
+                    return;
+                }
+                selectedDate = '';
+                histDates = {};
+                UI.renderDateButtons('今天', false);
+                UI.setClocksVisible(true);
+                UI.setSourceStatus(false, '获取失败');
+                UI.toast('该日期数据获取失败，请换个日期重试', 'error');
+            })
+            .then(function () {
+                if (retried) return;
+                histLoading = false;
+                ['btn-refresh-home', 'btn-refresh-today', 'btn-refresh-perf'].forEach(function (id) {
+                    const b = UI.$(id);
+                    if (b) b.querySelector('i').className = 'ri-refresh-line';
+                });
+            });
+    }
+
+    function exitHistory() {
+        if (!isHistMode()) return;
+        selectedDate = '';
+        histDates = {};
+        UI.renderDateButtons('今天', false);
+        UI.setClocksVisible(true);
+        UI.toast('已切回实时数据', 'info');
+        refresh();
+    }
+
     function refresh() {
-        if (isFetching) return;
+        if (isFetching || isHistMode()) return;
         isFetching = true;
-        const btn = UI.$('btn-refresh');
-        if (btn) btn.querySelector('i').className = 'ri-loader-4-line spinning';
+        ['btn-refresh-home', 'btn-refresh-today', 'btn-refresh-perf'].forEach(function (id) {
+            const b = UI.$(id);
+            if (b) b.querySelector('i').className = 'ri-loader-4-line spinning';
+        });
 
         const codes = collectCodes();
         const baseline = Store.getBaseline();
 
         Quote.fetchAll(codes)
             .then(function (quotes) {
+                if (isHistMode()) return;
                 latestQuotes = quotes;
-                const session = Session.evaluate(settings);
-                const result = Score.compute(quotes, baseline);
-                latestResult = result;
+                cacheNames(quotes);
+                const computed = Score.computeAll(quotes, baseline);
+                latestMarkets = computed.markets;
+                latestOverall = computed.overall;
 
-                UI.renderSession(session);
-                UI.renderSignal(result);
-                UI.renderAlerts(result.alerts);
-                UI.renderReasons(result.reasons);
-                UI.renderIndexes(quotes);
-                UI.renderSectorList(result.sectors);
-                UI.renderIndustryList(result.sectors);
-                UI.renderMetrics(result.metrics);
-                UI.renderWatchlist(Store.getWatchlist(), quotes);
+                const meta = Quote.getMeta();
+                lastFetchAt = Session.fetchText(meta.lastFetchAt || Date.now());
+                renderAll();
 
-                const updated = Score.updateBaseline(baseline, quotes);
+                let updated = baseline;
+                Baskets.MARKETS.forEach(function (m) {
+                    updated = Score.updateBaseline(updated, m.id, quotes);
+                });
                 Store.saveBaseline(updated);
 
                 UI.setSourceStatus(true, '已连接');
-                UI.setLastUpdate(Session.clockText() + ' 更新 · ' + result.metrics.stockCount + ' 只样本');
-                const info = Score.baselineInfo(updated);
-                UI.setBaselineDesc(info.ready
-                    ? '参考 ' + info.refDate + ' 曲线（' + info.points + ' 点），今日已记录 ' + info.todayPoints + ' 点'
-                    : '今日记录 ' + info.todayPoints + ' 点，明日开始可用于量能对比');
+                UI.setLastUpdate(lastFetchAt);
+
+                const infos = Baskets.MARKETS.map(function (m) {
+                    const info = Score.baselineInfo(updated, m.id);
+                    return m.short + ' ' + (info.ready ? info.points + ' 点' : '记录中');
+                });
+                UI.setBaselineDesc(infos.join(' · '));
 
                 Store.saveSnapshot({
-                    date: Session.todayKey(),
-                    score: result.score,
-                    level: result.level.key,
-                    at: Date.now()
+                    dates: Baskets.MARKETS.reduce(function (acc, m) {
+                        acc[m.id] = Session.todayKey(m.id);
+                        return acc;
+                    }, {}),
+                    at: Date.now(),
+                    markets: Baskets.MARKETS.reduce(function (acc, m) {
+                        const r = latestMarkets[m.id];
+                        if (r) acc[m.id] = { score: r.score, level: r.level.key };
+                        return acc;
+                    }, {}),
+                    overall: latestOverall ? { score: latestOverall.score, level: latestOverall.level.key } : null
                 });
             })
             .catch(function () {
                 UI.setSourceStatus(false, '连接失败');
                 if (!latestQuotes) {
-                    UI.$('signal-verdict').textContent = '行情获取失败，请检查网络后重试';
-                    UI.$('signal-action').textContent = '可点击右上角刷新按钮重试';
+                    UI.toast('行情获取失败，请检查网络后重试', 'error');
                 }
             })
             .then(function () {
                 isFetching = false;
-                if (btn) btn.querySelector('i').className = 'ri-refresh-line';
+                ['btn-refresh-home', 'btn-refresh-today', 'btn-refresh-perf'].forEach(function (id) {
+                    const b = UI.$(id);
+                    if (b) b.querySelector('i').className = 'ri-refresh-line';
+                });
             });
     }
 
+    function applyDate(key, value) {
+        if (value > todayStr()) {
+            UI.toast('不能选择未来日期', 'error');
+            return;
+        }
+        if (value === todayStr()) {
+            if (isHistMode()) exitHistory();
+            else UI.toast('当前已是今天', 'info');
+            return;
+        }
+        loadHistory(value, false);
+    }
 
+    function bindDatePicker() {
+        ['home', 'today', 'perf'].forEach(function (key) {
+            const btn = UI.$('btn-date-' + key);
+            const reset = document.querySelector('[data-date-reset="' + key + '"]');
+
+            if (btn) btn.addEventListener('click', function () {
+                if (histLoading) return;
+                if (UI.datePopoverOpen && UI.datePopoverOpen()) {
+                    UI.hideDatePopover();
+                    return;
+                }
+                UI.showDatePopover(key, isHistMode() ? selectedDate : todayStr(), function (value) {
+                    applyDate(key, value);
+                });
+            });
+
+            if (reset) reset.addEventListener('click', function () {
+                if (isHistMode()) exitHistory();
+                else UI.toast('当前已是今天', 'info');
+            });
+        });
+
+        UI.bindDatePopover();
+    }
     function schedulePoll() {
         if (pollTimer) clearInterval(pollTimer);
-        const session = Session.evaluate(settings);
         const interval = Math.max(5, Number(settings.refreshInterval) || 10);
         pollTimer = setInterval(function () {
-            const s = Session.evaluate(settings);
-            if (s.active) refresh();
+            if (isHistMode()) return;
+            const anyActive = Baskets.MARKETS.some(function (m) {
+                return Session.evaluate(m.id, settings).active;
+            });
+            if (anyActive) refresh();
         }, interval * 1000);
     }
 
     function bindNav() {
         document.querySelectorAll('.nav-item').forEach(function (btn) {
             btn.addEventListener('click', function () {
-                UI.switchPage(btn.getAttribute('data-page'));
-                if (btn.getAttribute('data-page') === 'watch') {
-                    UI.renderWatchlist(Store.getWatchlist(), latestQuotes);
-                }
+                const page = btn.getAttribute('data-page');
+                UI.switchPage(page);
+                if (page === 'watch') UI.renderWatchlist(Store.getWatchlist(), latestQuotes);
+                if (page === 'today') UI.renderToday(todayMarket, payloadOf(todayMarket));
+                if (page === 'perf') UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                if (page === 'home') { UI.renderHomeStatus(homeStatus()); UI.renderHome(latestOverall, latestMarkets); }
             });
         });
     }
 
+    function bindMarketTabs() {
+        document.addEventListener('click', function (e) {
+            const tab = e.target.closest('.market-tab');
+            if (tab) {
+                const kind = tab.getAttribute('data-kind');
+                const marketId = tab.getAttribute('data-market');
+                if (kind === 'today') {
+                    todayMarket = marketId;
+                    UI.renderTabs('today', todayMarket);
+                    UI.renderToday(todayMarket, payloadOf(todayMarket));
+                    UI.$('today-title').textContent = '今日 · ' + Baskets.getMarket(marketId).name;
+                } else if (kind === 'perf') {
+                    perfMarket = marketId;
+                    UI.renderTabs('perf', perfMarket);
+                    UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                    UI.$('perf-title').textContent = '业绩 · ' + Baskets.getMarket(marketId).name;
+                }
+                UI.renderClocks(todayMarket, perfMarket);
+                return;
+            }
+
+            const gotoPerf = e.target.closest('[data-goto-perf]');
+            if (gotoPerf) {
+                perfMarket = gotoPerf.getAttribute('data-goto-perf');
+                UI.switchPage('perf');
+                UI.renderTabs('perf', perfMarket);
+                UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                UI.$('perf-title').textContent = '业绩 · ' + Baskets.getMarket(perfMarket).name;
+                return;
+            }
+
+            const gotoToday = e.target.closest('[data-goto-today]');
+            if (gotoToday) {
+                todayMarket = gotoToday.getAttribute('data-goto-today');
+                UI.switchPage('today');
+                UI.renderTabs('today', todayMarket);
+                UI.renderToday(todayMarket, payloadOf(todayMarket));
+                UI.$('today-title').textContent = '今日 · ' + Baskets.getMarket(todayMarket).name;
+                return;
+            }
+
+            const sectorCard = e.target.closest('.industry-card');
+            if (sectorCard && sectorCard.closest('#perf-content')) {
+                const id = sectorCard.getAttribute('data-sector');
+                UI.toggleSector(perfMarket, id);
+                UI.renderPerf(perfMarket, payloadOf(perfMarket));
+            }
+        });
+    }
     function bindTheme() {
         document.querySelectorAll('.theme-btn[data-theme]').forEach(function (btn) {
             btn.addEventListener('click', function () {
@@ -138,55 +522,55 @@ const App = (function () {
             half.checked = !!settings.halfDay;
             half.addEventListener('change', function () {
                 saveSetting('halfDay', half.checked);
-                UI.renderSession(Session.evaluate(settings));
                 UI.toast(half.checked ? '已标记今日半日市' : '已取消半日市', 'info');
+                refresh();
             });
         }
         if (stop) {
             stop.checked = !!settings.marketStopped;
             stop.addEventListener('change', function () {
                 saveSetting('marketStopped', stop.checked);
-                UI.renderSession(Session.evaluate(settings));
                 UI.toast(stop.checked ? '已标记今日休市' : '已取消休市', 'info');
+                refresh();
             });
         }
     }
 
     function bindRefreshButtons() {
-        ['btn-refresh', 'btn-refresh-industry'].forEach(function (id) {
+        ['btn-refresh-home', 'btn-refresh-today', 'btn-refresh-perf', 'btn-page-refresh'].forEach(function (id) {
             const btn = UI.$(id);
-            if (btn) btn.addEventListener('click', function () { refresh(); });
-        });
-        const pageBtn = UI.$('btn-page-refresh');
-        if (pageBtn) pageBtn.addEventListener('click', function () { refresh(); UI.toast('已刷新', 'success'); });
-    }
-
-    function bindIndustry() {
-        const gotoBtn = UI.$('btn-goto-industry');
-        if (gotoBtn) gotoBtn.addEventListener('click', function () { UI.switchPage('industry'); });
-
-        const list = UI.$('industry-list');
-        if (list) {
-            list.addEventListener('click', function (e) {
-                const card = e.target.closest('.industry-card');
-                if (!card) return;
-                const id = card.getAttribute('data-sector');
-                UI.toggleSector(id);
-                if (latestResult) UI.renderIndustryList(latestResult.sectors);
+            if (btn) btn.addEventListener('click', function () {
+                if (isHistMode()) {
+                    loadHistory(selectedDate, true);
+                    return;
+                }
+                refresh();
+                UI.toast('已刷新', 'success');
             });
-        }
+        });
     }
 
     function normalizeCode(input) {
         let v = String(input || '').trim().toLowerCase();
         if (!v) return null;
-        v = v.replace(/[^0-9a-z]/g, '');
-        if (/^hk\d{4,5}$/.test(v)) {
-            const digits = v.replace('hk', '');
-            return 'hk' + digits.padStart(5, '0');
+        v = v.replace(/[^0-9a-z.]/g, '');
+        if (/^hk\d{1,5}$/.test(v)) {
+            return 'hk' + v.replace('hk', '').padStart(5, '0');
         }
-        if (/^\d{4,5}$/.test(v)) {
+        if (/^\d{1,5}$/.test(v)) {
             return 'hk' + v.padStart(5, '0');
+        }
+        if (/^(sh|sz)\d{6}$/.test(v)) {
+            return v;
+        }
+        if (/^\d{6}$/.test(v)) {
+            return (/^(6|9)/.test(v) ? 'sh' : 'sz') + v;
+        }
+        if (/^us[a-z]{1,5}$/.test(v)) {
+            return 'us' + v.replace('us', '').toUpperCase();
+        }
+        if (/^[a-z]{1,5}$/.test(v)) {
+            return 'us' + v.toUpperCase();
         }
         return null;
     }
@@ -195,7 +579,7 @@ const App = (function () {
         const addBtn = UI.$('btn-watch-add');
         if (addBtn) {
             addBtn.addEventListener('click', function () {
-                UI.showInput('添加自选', '支持 4-5 位港股代码，自动补 hk 前缀', '如 00700', function (value) {
+                UI.showInput('添加自选', '港股 5 位数字；A 股 6 位数字；美股字母代码', '如 00700 / 600519 / AAPL', function (value) {
                     const code = normalizeCode(value);
                     if (!code) {
                         UI.toast('代码格式不正确', 'error');
@@ -266,7 +650,7 @@ const App = (function () {
         const clearBase = UI.$('btn-baseline-clear');
         if (clearBase) {
             clearBase.addEventListener('click', function () {
-                UI.showConfirm('重置量能基线', '将清空今日与历史量能记录，需重新积累一天。', function () {
+                UI.showConfirm('重置量能基线', '将清空三地市场今日与历史量能记录，需重新积累一天。', function () {
                     Store.clearBaseline();
                     UI.setBaselineDesc('已清空，今日开始重新记录');
                     UI.toast('量能基线已重置', 'success');
@@ -277,7 +661,7 @@ const App = (function () {
         if (reload) {
             reload.addEventListener('click', function () {
                 UI.showConfirm('重新加载', '将强制刷新页面资源，设置与自选不受影响。', function () {
-                    location.reload(true);
+                    location.reload();
                 });
             });
         }
@@ -285,11 +669,9 @@ const App = (function () {
 
     function startClock() {
         if (clockTimer) clearInterval(clockTimer);
-        UI.renderClock();
+        UI.renderClocks(todayMarket, perfMarket);
         clockTimer = setInterval(function () {
-            UI.renderClock();
-            const session = Session.evaluate(settings);
-            UI.renderSession(session);
+            UI.renderClocks(todayMarket, perfMarket);
         }, 1000);
     }
 
@@ -298,26 +680,36 @@ const App = (function () {
         UI.applyTheme(settings.theme || 'light');
         UI.applyInterval(settings.refreshInterval || 10);
 
+        UI.renderTabs('today', todayMarket);
+        UI.renderTabs('perf', perfMarket);
+        UI.$('today-title').textContent = '今日 · ' + Baskets.getMarket(todayMarket).name;
+        UI.$('perf-title').textContent = '业绩 · ' + Baskets.getMarket(perfMarket).name;
+
         bindNav();
+        bindMarketTabs();
         bindTheme();
         bindInterval();
         bindToggles();
         bindRefreshButtons();
-        bindIndustry();
+        bindDatePicker();
         bindWatch();
         bindModals();
         bindSettingsActions();
 
+        UI.renderDateButtons('今天', false);
+
         startClock();
-        UI.renderSession(Session.evaluate(settings));
+        UI.renderToday(todayMarket, { result: null, quotes: {}, session: Session.evaluate(todayMarket, settings), cutoff: { text: '数据截止 —', stale: false } });
+        UI.renderPerf(perfMarket, { result: null, quotes: {}, session: Session.evaluate(perfMarket, settings), cutoff: { text: '数据截止 —', stale: false } });
         UI.renderWatchlist(Store.getWatchlist(), null);
+        UI.renderHomeStatus(homeStatus());
         UI.setSourceStatus(false, '未连接');
 
         refresh();
         schedulePoll();
 
         document.addEventListener('visibilitychange', function () {
-            if (!document.hidden) refresh();
+            if (!document.hidden && !isHistMode()) refresh();
         });
     }
 
@@ -325,7 +717,8 @@ const App = (function () {
         init: init,
         refresh: refresh,
         getQuotes: function () { return latestQuotes; },
-        getResult: function () { return latestResult; }
+        getMarkets: function () { return latestMarkets; },
+        getOverall: function () { return latestOverall; }
     };
 })();
 

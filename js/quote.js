@@ -38,7 +38,8 @@ const Quote = (function () {
         const low = toNumber(parts[34]);
         const change = toNumber(parts[31]);
         const changePct = toNumber(parts[32]);
-        const amount = toNumber(parts[37]);
+        let amount = toNumber(parts[37]);
+        if (/^(sh|sz)/.test(code)) amount = amount * 10000;
         const turnoverRate = toNumber(parts[38]);
         const amplitude = toNumber(parts[43]);
         const pe = toNumber(parts[39]);
@@ -65,7 +66,8 @@ const Quote = (function () {
             turnoverRate: turnoverRate,
             pe: pe,
             time: time,
-            isIndex: /^(hkHSI|hkHSTECH|hkHSCEI|hkHSCICH)$/.test(code),
+            isIndex: Baskets.isIndexCode(code),
+            market: Baskets.detectMarketByCode(code),
             openPct: prevClose > 0 && open > 0 ? ((open - prevClose) / prevClose) * 100 : 0,
             rangePos: high > low ? (price - low) / (high - low) : 0.5
         };
@@ -181,9 +183,139 @@ const Quote = (function () {
         };
     }
 
+    const HIST_SUFFIX = {};
+
+    function histRows(json, sym) {
+        if (!json || !json.data) return null;
+        const root = json.data[sym];
+        if (!root) return null;
+        const rows = root.day || root.qfqday || root.hfqday;
+        return rows && rows.length ? rows : null;
+    }
+
+    function trySuffix(code, count) {
+        const list = ['.N', '.OQ'];
+        const idx = HIST_SUFFIX[code] ? list.indexOf(HIST_SUFFIX[code]) : -1;
+        if (idx > 0) list.splice(idx, 1).unshift(HIST_SUFFIX[code]);
+        const minRows = 20;
+        let i = 0;
+        function next() {
+            if (i >= list.length) return Promise.resolve(null);
+            const sym = code + list[i++];
+            return fetchHistRaw(sym, count).then(function (rows) {
+                if (rows && rows.length >= minRows) {
+                    HIST_SUFFIX[code] = sym.slice(code.length);
+                    return rows;
+                }
+                return next();
+            });
+        }
+        return next();
+    }
+
+    function fetchHistRaw(sym, count) {
+        const isUs = /^us/.test(sym);
+        const api = isUs ? 'usfqkline' : 'kline';
+        const tail = isUs ? '/get?param=' + sym + ',day,,,' + (count || 120) + ',qfq' : '/kline?param=' + sym + ',day,,,' + (count || 120);
+        const url = 'https://web.ifzq.gtimg.cn/appstock/app/' + api + tail;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = setTimeout(function () {
+            if (controller) controller.abort();
+        }, TIMEOUT);
+        const opts = { method: 'GET', cache: 'no-store', credentials: 'omit' };
+        if (controller) opts.signal = controller.signal;
+        return fetch(url, opts)
+            .then(function (res) { return res.json(); })
+            .then(function (json) {
+                clearTimeout(timer);
+                return histRows(json, sym);
+            })
+            .catch(function () {
+                clearTimeout(timer);
+                return null;
+            });
+    }
+
+    function fetchHistory(code, count) {
+        if (!/^us/.test(code)) {
+            return fetchHistRaw(code, count);
+        }
+        if (/^us(DJI|IXIC|INX|SPX|NDX)$/.test(code)) {
+            return fetchHistRaw(code, count);
+        }
+        return trySuffix(code, count);
+    }
+
+    function historyToQuote(code, rows, index) {
+        const r = rows[index];
+        if (!r) return null;
+        const open = toNumber(r[1]);
+        const close = toNumber(r[2]);
+        const high = toNumber(r[3]);
+        const low = toNumber(r[4]);
+        const volume = toNumber(r[5]);
+        const prev = index > 0 ? toNumber(rows[index - 1][2]) : open;
+        if (!isFinite(close) || close <= 0) return null;
+        if (!isFinite(prev) || prev <= 0) return null;
+        return {
+            code: code,
+            name: code,
+            price: close,
+            prevClose: prev,
+            open: open,
+            high: high,
+            low: low,
+            volume: volume,
+            amount: close * volume,
+            change: close - prev,
+            changePct: ((close - prev) / prev) * 100,
+            amplitude: ((high - low) / prev) * 100,
+            turnoverRate: 0,
+            pe: 0,
+            time: r[0],
+            isIndex: Baskets.isIndexCode(code),
+            market: Baskets.detectMarketByCode(code),
+            openPct: ((open - prev) / prev) * 100,
+            rangePos: high > low ? (close - low) / (high - low) : 0.5
+        };
+    }
+
+    function fetchHistories(codes, count) {
+        const out = {};
+        const concurrency = 8;
+        let cursor = 0;
+        function worker() {
+            if (cursor >= codes.length) return Promise.resolve();
+            const code = codes[cursor++];
+            return fetchHistory(code, count).then(function (rows) {
+                if (rows && rows.length) out[code] = rows;
+                return worker();
+            });
+        }
+        const workers = [];
+        for (let i = 0; i < concurrency; i++) workers.push(worker());
+        return Promise.all(workers).then(function () { return out; });
+    }
+
+    function findIndexByDate(rows, date) {
+        if (!rows || !rows.length || !date) return -1;
+        let idx = -1;
+        for (let i = 0; i < rows.length; i++) {
+            const d = String(rows[i][0] || '').slice(0, 10);
+            if (!d) continue;
+            if (d <= date) idx = i;
+            else break;
+        }
+        return idx;
+    }
+
     return {
         fetchAll: fetchAll,
         fetchMinute: fetchMinute,
+        fetchHistory: fetchHistory,
+        fetchHistories: fetchHistories,
+        findIndexByDate: findIndexByDate,
+        historyToQuote: historyToQuote,
         getMeta: getMeta
     };
 })();
