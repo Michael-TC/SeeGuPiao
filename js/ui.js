@@ -216,12 +216,235 @@ const UI = (function () {
             '</div>';
     }
 
-    function industryListHtml(marketId, sectors) {
+    function trendBlockHtml(trend) {
+        if (!trend || !trend.points || trend.points.length < 2) return '';
+        const pts = trend.points;
+        const W = 100;
+        const H = 44;
+        const P = 2;
+        const n = pts.length;
+        const recent = [];
+        let acc = 0;
+        for (let i = n - 1; i >= 0; i--) {
+            acc += Number(pts[i].pct) || 0;
+            recent[i] = Math.round(acc * 100) / 100;
+        }
+        let min = Infinity;
+        let max = -Infinity;
+        pts.forEach(function (p, i) {
+            if (p.value < min) min = p.value;
+            if (p.value > max) max = p.value;
+            const rv = 1 + recent[i] / 100;
+            if (rv < min) min = rv;
+            if (rv > max) max = rv;
+        });
+        const span = Math.max(Math.abs(max - 1), Math.abs(min - 1));
+        const scale = span > 1e-6 ? span : 0.0004;
+        const slot = (W - P * 2) / n;
+        const barW = Math.max(1.2, Math.min(4.5, slot * 0.55));
+        const baseY = H / 2;
+        const half = H / 2 - P;
+        function yOf(v) {
+            const y = baseY - ((v - 1) / scale) * half;
+            return y < P ? P : (y > H - P ? H - P : y);
+        }
+        let maxAbs = 0;
+        pts.forEach(function (p) {
+            const v = Math.abs(Number(p.pct) || 0);
+            if (v > maxAbs) maxAbs = v;
+        });
+        if (maxAbs <= 0) maxAbs = 1;
+        let bars = '';
+        let line = '';
+        let tips = '';
+        let recentLine = '';
+        const data = [];
+        pts.forEach(function (p, i) {
+            const cx = P + slot * (i + 0.5);
+            const y = yOf(p.value);
+            const dayPct = Number(p.pct);
+            const dayUp = !(dayPct < 0);
+            let h = (Math.abs(dayPct) / maxAbs) * half;
+            if (h < 0.8) h = 0.8;
+            const y0 = dayUp ? (baseY - h) : baseY;
+            const tipY = dayUp ? (baseY - h) : (baseY + h);
+            bars += '<rect x="' + (cx - barW / 2).toFixed(2) + '" y="' + y0.toFixed(2) + '" width="' + barW.toFixed(2) + '" height="' + h.toFixed(2) + '" rx="0.6" fill="' + (dayUp ? 'var(--color-up)' : 'var(--color-down)') + '" fill-opacity="0.88"></rect>';
+            line += (i ? ' L' : 'M') + cx.toFixed(2) + ' ' + y.toFixed(2);
+            tips += (i ? ' L' : 'M') + cx.toFixed(2) + ' ' + tipY.toFixed(2);
+            recentLine += (i ? ' L' : 'M') + cx.toFixed(2) + ' ' + yOf(1 + recent[i] / 100).toFixed(2);
+            const cumPct = Math.round((p.value - 1) * 10000) / 100;
+            data.push([p.date, isFinite(dayPct) ? Math.round(dayPct * 100) / 100 : 0, Math.round(y * 100) / 100, recent[i], isFinite(cumPct) ? cumPct : 0]);
+        });
+
+        const up = trend.changePct >= 0;
+        const stroke = up ? 'var(--color-up)' : 'var(--color-down)';
+        const startText = String(pts[0].date).slice(5);
+        const endText = String(pts[n - 1].date).slice(5);
+        const rangeText = startText + ' ~ ' + endText;
+        const defClass = 'industry-trend-pct ' + pctClass(trend.changePct);
+        return '<div class="industry-trend">' +
+            '<div class="industry-trend-head">' +
+            '<span class="industry-trend-label">' + esc(trend.label) + '</span>' +
+            '<span class="industry-trend-legend">' +
+            '<i class="industry-legend-item daily">日涨跌<b class="industry-legend-val" data-default-text="' + esc(pctText(pts[n - 1].pct)) + '">' + pctText(pts[n - 1].pct) + '</b></i>' +
+            '<i class="industry-legend-item cum ' + (up ? 'up' : 'down') + '">累计<b class="industry-legend-val" data-default-text="' + esc(pctText((pts[n - 1].value - 1) * 100)) + '">' + pctText((pts[n - 1].value - 1) * 100) + '</b></i>' +
+            '<i class="industry-legend-item recent">近日累计<b class="industry-legend-val" data-default-text="' + esc(pctText(recent[n - 1])) + '">' + pctText(recent[n - 1]) + '</b></i>' +
+            '</span>' +
+            '<span class="' + defClass + '" data-default-text="' + esc(pctText(trend.changePct)) + '" data-default-class="' + defClass + '">' + pctText(trend.changePct) + '</span>' +
+            '</div>' +
+            '<div class="industry-spark-wrap" data-trend="' + esc(JSON.stringify(data)) + '">' +
+            '<svg class="industry-spark" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">' +
+            bars +
+            '<line class="industry-spark-base" x1="' + P + '" y1="' + baseY.toFixed(2) + '" x2="' + (W - P) + '" y2="' + baseY.toFixed(2) + '"></line>' +
+            '<path d="' + tips + '" fill="none" stroke="var(--accent-color)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>' +
+            '<path d="' + line + '" fill="none" stroke="' + stroke + '" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>' +
+            '<path d="' + recentLine + '" fill="none" stroke="var(--color-recent)" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"></path>' +
+            '</svg>' +
+            '<span class="industry-spark-cursor"></span>' +
+            '<span class="industry-spark-dot"></span>' +
+            '</div>' +
+            '<div class="industry-trend-foot">' +
+            '<span class="industry-trend-date" data-default-text="' + esc(rangeText) + '">' + esc(rangeText) + '</span>' +
+            '</div>' +
+            '</div>';
+    }
+
+    let trendPress = null;
+    let trendBound = false;
+
+    function trendDataOf(wrap) {
+        if (!wrap) return null;
+        if (wrap.trendData) return wrap.trendData;
+        const raw = wrap.getAttribute('data-trend');
+        if (!raw) return null;
+        try {
+            wrap.trendData = JSON.parse(raw);
+        } catch (err) {
+            return null;
+        }
+        return wrap.trendData;
+    }
+
+    function trendIndexAt(wrap, clientX) {
+        const days = trendDataOf(wrap);
+        if (!days || days.length < 2) return -1;
+        const rect = wrap.getBoundingClientRect();
+        if (!rect.width) return -1;
+        const W = 100;
+        const P = 2;
+        const n = days.length;
+        const slot = (W - P * 2) / n;
+        const xv = ((clientX - rect.left) / rect.width) * W;
+        let i = Math.round((xv - P) / slot - 0.5);
+        if (i < 0) i = 0;
+        if (i > n - 1) i = n - 1;
+        return i;
+    }
+
+    function showTrendAt(wrap, clientX) {
+        const days = trendDataOf(wrap);
+        if (!days) return;
+        const i = trendIndexAt(wrap, clientX);
+        if (i < 0) return;
+        const W = 100;
+        const H = 44;
+        const P = 2;
+        const n = days.length;
+        const slot = (W - P * 2) / n;
+        const cx = P + slot * (i + 0.5);
+        const d = days[i];
+        const card = wrap.parentNode;
+        const cursor = wrap.querySelector('.industry-spark-cursor');
+        const dot = wrap.querySelector('.industry-spark-dot');
+        const pctEl = card.querySelector('.industry-trend-pct');
+        const dateEl = card.querySelector('.industry-trend-date');
+        if (cursor) {
+            cursor.style.display = 'block';
+            cursor.style.left = (cx / W * 100).toFixed(2) + '%';
+        }
+        if (dot) {
+            const v = Number(d[1]);
+            dot.style.display = 'block';
+            dot.style.left = (cx / W * 100).toFixed(2) + '%';
+            dot.style.top = (Number(d[2]) / H * 100).toFixed(2) + '%';
+            dot.style.background = v < 0 ? 'var(--color-down)' : 'var(--color-up)';
+        }
+        if (pctEl) {
+            const v = Number(d[1]);
+            pctEl.textContent = pctText(v);
+            pctEl.className = 'industry-trend-pct ' + pctClass(v);
+        }
+        if (dateEl) dateEl.textContent = String(d[0]).slice(5);
+        setLegendVals(card, Number(d[1]), Number(d[4]), Number(d[3]));
+    }
+
+    function resetTrend(wrap) {
+        if (!wrap) return;
+        const card = wrap.parentNode;
+        const cursor = wrap.querySelector('.industry-spark-cursor');
+        const dot = wrap.querySelector('.industry-spark-dot');
+        if (cursor) cursor.style.display = 'none';
+        if (dot) dot.style.display = 'none';
+        const pctEl = card.querySelector('.industry-trend-pct');
+        const dateEl = card.querySelector('.industry-trend-date');
+        if (pctEl) {
+            pctEl.textContent = pctEl.getAttribute('data-default-text');
+            pctEl.className = pctEl.getAttribute('data-default-class');
+        }
+        if (dateEl) dateEl.textContent = dateEl.getAttribute('data-default-text');
+        resetLegendVals(card);
+    }
+
+    function setLegendVals(card, dayV, cumV, recentV) {
+        if (!card) return;
+        const vals = card.querySelectorAll('.industry-legend-val');
+        const arr = [dayV, cumV, recentV];
+        vals.forEach(function (el, i) {
+            const v = Number(arr[i]);
+            el.textContent = pctText(isFinite(v) ? v : 0);
+        });
+    }
+
+    function resetLegendVals(card) {
+        if (!card) return;
+        card.querySelectorAll('.industry-legend-val').forEach(function (el) {
+            const t = el.getAttribute('data-default-text');
+            if (t != null) el.textContent = t;
+        });
+    }
+
+    function bindTrendInteractions() {
+        if (trendBound) return;
+        trendBound = true;
+        document.addEventListener('pointerdown', function (e) {
+            const wrap = e.target && e.target.closest ? e.target.closest('.industry-spark-wrap') : null;
+            if (!wrap) return;
+            trendPress = wrap;
+            showTrendAt(wrap, e.clientX);
+            if (wrap.setPointerCapture && e.pointerId != null) {
+                try { wrap.setPointerCapture(e.pointerId); } catch (err) {}
+            }
+        });
+        document.addEventListener('pointermove', function (e) {
+            if (!trendPress) return;
+            showTrendAt(trendPress, e.clientX);
+        });
+        function endPress() {
+            if (!trendPress) return;
+            resetTrend(trendPress);
+            trendPress = null;
+        }
+        document.addEventListener('pointerup', endPress);
+        document.addEventListener('pointercancel', endPress);
+    }
+
+    function industryListHtml(marketId, sectors, trends) {
         if (!sectors || !sectors.length) return '<div class="empty-hint">暂无数据</div>';
         const openId = expandedSector[marketId] || null;
         return sectors.map(function (s) {
             const isOpen = openId === s.id;
             const members = isOpen ? '<div class="member-list">' + s.members.map(memberRowHtml).join('') + '</div>' : '';
+            const trend = trends ? trendBlockHtml(trends[s.id]) : '';
             return '<div class="industry-card' + (isOpen ? ' open' : '') + '" data-sector="' + s.id + '">' +
                 '<div class="industry-head">' +
                 '<div class="industry-title"><i class="' + s.icon + '"></i><span>' + esc(s.name) + '</span></div>' +
@@ -232,6 +455,7 @@ const UI = (function () {
                 '</div>' +
                 '<div class="industry-sub">' + s.upCount + '/' + s.count + ' 上涨 · 均值 ' + pctText(s.avgPct) + ' · 强度 ' + Math.round(s.strength) + '</div>' +
                 '<div class="industry-bar-wrap"><div class="industry-bar ' + (s.medianPct >= 0 ? 'up' : 'down') + '" style="width:' + Math.max(6, Math.min(100, s.strength)) + '%"></div></div>' +
+                trend +
                 members +
                 '</div>';
         }).join('');
@@ -290,7 +514,7 @@ const UI = (function () {
         }
         box.innerHTML = sessionBarHtml(payload.session, payload.cutoff, payload.fetchAt, market.name) +
             '<div class="industry-hint">点击行业卡片展开成分股。行业涨幅取成分股中位数，避免单只暴涨拉偏。</div>' +
-            '<div class="industry-list">' + industryListHtml(market.id, result.sectors) + '</div>';
+            '<div class="industry-list">' + industryListHtml(market.id, result.sectors, payload.trends) + '</div>';
     }
 
     function compareListHtml(markets) {
@@ -610,6 +834,7 @@ const UI = (function () {
         renderClocks: renderClocks,
         setClocksVisible: setClocksVisible,
         toggleSector: toggleSector,
+        bindTrendInteractions: bindTrendInteractions,
         renderDateButtons: renderDateButtons,
         showDatePopover: showDatePopover,
         hideDatePopover: hideDatePopover,

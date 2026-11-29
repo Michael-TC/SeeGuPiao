@@ -14,6 +14,11 @@ const App = (function () {
     let histDates = {};
     let histLoading = false;
     let nameCache = {};
+    let trendCache = {};
+    let trendPending = {};
+    let trendStale = {};
+    let retryTimer = null;
+    let retryDelay = 0;
 
     function loadSettings() {
         settings = {
@@ -102,7 +107,8 @@ const App = (function () {
                 quotes: latestQuotes || {},
                 session: histSession(marketId, selectedDate),
                 cutoff: histCutoff(marketId, selectedDate),
-                fetchAt: lastFetchAt
+                fetchAt: lastFetchAt,
+                trends: trendsOf(marketId)
             };
         }
         return {
@@ -110,7 +116,8 @@ const App = (function () {
             quotes: latestQuotes || {},
             session: Session.evaluate(marketId, settings),
             cutoff: Session.dataCutoff(latestQuotes, marketId, Session.evaluate(marketId, settings)),
-            fetchAt: lastFetchAt
+            fetchAt: lastFetchAt,
+            trends: trendsOf(marketId)
         };
     }
 
@@ -118,7 +125,7 @@ const App = (function () {
         UI.renderHomeStatus(homeStatus());
         UI.renderHome(latestOverall, latestMarkets);
         UI.renderToday(todayMarket, payloadOf(todayMarket));
-        UI.renderPerf(perfMarket, payloadOf(perfMarket));
+        renderPerfView();
         UI.renderWatchlist(Store.getWatchlist(), latestQuotes);
     }
 
@@ -241,6 +248,148 @@ const App = (function () {
         return out;
     }
 
+    const TREND_BARS = 10;
+    const TREND_MIN_MEMBERS = 3;
+
+    function medianOf(list) {
+        if (!list || !list.length) return 0;
+        const sorted = list.slice().sort(function (a, b) { return a - b; });
+        const mid = Math.floor(sorted.length / 2);
+        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    }
+
+    function trendDateKey(marketId) {
+        return marketId + '|' + (selectedDate || todayStr());
+    }
+
+    function trendsOf(marketId) {
+        return trendCache[trendDateKey(marketId)] || null;
+    }
+
+    function trendCount(date) {
+        const days = Math.floor((Date.parse(todayStr()) - Date.parse(date)) / 86400000);
+        const base = TREND_BARS + 6;
+        if (!isFinite(days) || days <= 0) return base;
+        return Math.min(640, base + days);
+    }
+
+    function trendCovered(code, date) {
+        const rows = histRows[code];
+        if (!rows || rows.length < TREND_BARS + 2) return false;
+        return Quote.findIndexByDate(rows, date) >= TREND_BARS;
+    }
+
+    function sectorTrends(marketId, rowsByCode, date) {
+        const market = Baskets.getMarket(marketId);
+        const out = {};
+        if (!market) return out;
+        market.sectors.forEach(function (sector) {
+            const counts = {};
+            sector.members.forEach(function (code) {
+                const rows = rowsByCode[code];
+                if (!rows || rows.length < 2) return;
+                for (let i = 1; i < rows.length; i++) {
+                    const d = String(rows[i][0] || '').slice(0, 10);
+                    if (!d || d > date) continue;
+                    const cur = toNum(rows[i][2]);
+                    const prev = toNum(rows[i - 1][2]);
+                    if (!(cur > 0) || !(prev > 0)) continue;
+                    counts[d] = (counts[d] || 0) + 1;
+                }
+            });
+            const minCount = Math.max(TREND_MIN_MEMBERS, Math.ceil(sector.members.length / 3));
+            const days = Object.keys(counts).filter(function (d) {
+                return counts[d] >= minCount;
+            }).sort();
+            const window = days.slice(-TREND_BARS);
+            if (window.length < 2) return;
+            const points = [];
+            let cum = 0;
+            window.forEach(function (d) {
+                const pcts = [];
+                sector.members.forEach(function (code) {
+                    const rows = rowsByCode[code];
+                    if (!rows) return;
+                    const idx = Quote.findIndexByDate(rows, d);
+                    if (idx <= 0) return;
+                    if (String(rows[idx][0] || '').slice(0, 10) !== d) return;
+                    const cur = toNum(rows[idx][2]);
+                    const prev = toNum(rows[idx - 1][2]);
+                    if (!(cur > 0) || !(prev > 0)) return;
+                    pcts.push(((cur - prev) / prev) * 100);
+                });
+                if (!pcts.length) return;
+                const dayPct = medianOf(pcts);
+                cum += dayPct;
+                points.push({ date: d, value: 1 + cum / 100, pct: dayPct });
+            });
+            if (points.length < 2) return;
+            out[sector.id] = {
+                label: '近 ' + points.length + ' 个交易日',
+                changePct: cum,
+                points: points
+            };
+        });
+        return out;
+    }
+
+    const TREND_RETRY_MS = 60000;
+    let trendFailAt = {};
+
+    function ensureTrends(marketId) {
+        const date = selectedDate || todayStr();
+        const key = marketId + '|' + date;
+        if (trendPending[key]) return;
+        if (trendCache[key] && !trendStale[key]) return;
+        if (trendFailAt[key] && Date.now() - trendFailAt[key] < TREND_RETRY_MS) return;
+        const market = Baskets.getMarket(marketId);
+        if (!market) return;
+        const codes = [];
+        market.sectors.forEach(function (s) {
+            s.members.forEach(function (c) {
+                if (codes.indexOf(c) === -1) codes.push(c);
+            });
+        });
+        const need = codes.filter(function (c) { return !trendCovered(c, date); });
+        trendPending[key] = true;
+        const count = trendCount(date);
+        const job = need.length ? Quote.fetchHistories(need, count) : Promise.resolve({});
+        job.then(function (got) {
+            let gotCount = 0;
+            Object.keys(got || {}).forEach(function (code) {
+                const rows = got[code];
+                if (rows && rows.length) {
+                    histRows[code] = rows;
+                    gotCount++;
+                }
+            });
+            delete trendPending[key];
+            if (need.length && gotCount === 0) {
+                trendFailAt[key] = Date.now();
+                return;
+            }
+            const rowsByCode = {};
+            codes.forEach(function (c) { if (histRows[c]) rowsByCode[c] = histRows[c]; });
+            trendCache[key] = sectorTrends(marketId, rowsByCode, date);
+            if (need.length && gotCount < need.length) {
+                trendStale[key] = true;
+                trendFailAt[key] = Date.now();
+            } else {
+                delete trendStale[key];
+                delete trendFailAt[key];
+            }
+            if (perfMarket === marketId && UI.getPage() === 'perf') renderPerfView();
+        }).catch(function () {
+            delete trendPending[key];
+            trendFailAt[key] = Date.now();
+        });
+    }
+
+    function renderPerfView() {
+        UI.renderPerf(perfMarket, payloadOf(perfMarket));
+        ensureTrends(perfMarket);
+    }
+
     function loadHistory(date, silent) {
         if (histLoading) return;
         const prevDate = selectedDate;
@@ -346,6 +495,7 @@ const App = (function () {
 
                 UI.setSourceStatus(true, '已连接');
                 UI.setLastUpdate(lastFetchAt);
+                clearRetry();
 
                 const infos = Baskets.MARKETS.map(function (m) {
                     const info = Score.baselineInfo(updated, m.id);
@@ -370,8 +520,9 @@ const App = (function () {
             .catch(function () {
                 UI.setSourceStatus(false, '连接失败');
                 if (!latestQuotes) {
-                    UI.toast('行情获取失败，请检查网络后重试', 'error');
+                    UI.toast('行情获取失败，正在自动重试…', 'error');
                 }
+                scheduleRetry();
             })
             .then(function () {
                 isFetching = false;
@@ -431,6 +582,23 @@ const App = (function () {
         }, interval * 1000);
     }
 
+    function scheduleRetry() {
+        if (retryTimer || isHistMode()) return;
+        retryDelay = retryDelay ? Math.min(retryDelay * 2, 60) : 5;
+        retryTimer = setTimeout(function () {
+            retryTimer = null;
+            if (!isHistMode() && !isFetching) refresh();
+        }, retryDelay * 1000);
+    }
+
+    function clearRetry() {
+        if (retryTimer) {
+            clearTimeout(retryTimer);
+            retryTimer = null;
+        }
+        retryDelay = 0;
+    }
+
     function bindNav() {
         document.querySelectorAll('.nav-item').forEach(function (btn) {
             btn.addEventListener('click', function () {
@@ -438,7 +606,7 @@ const App = (function () {
                 UI.switchPage(page);
                 if (page === 'watch') UI.renderWatchlist(Store.getWatchlist(), latestQuotes);
                 if (page === 'today') UI.renderToday(todayMarket, payloadOf(todayMarket));
-                if (page === 'perf') UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                if (page === 'perf') renderPerfView();
                 if (page === 'home') { UI.renderHomeStatus(homeStatus()); UI.renderHome(latestOverall, latestMarkets); }
             });
         });
@@ -458,7 +626,7 @@ const App = (function () {
                 } else if (kind === 'perf') {
                     perfMarket = marketId;
                     UI.renderTabs('perf', perfMarket);
-                    UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                    renderPerfView();
                     UI.$('perf-title').textContent = '业绩 · ' + Baskets.getMarket(marketId).name;
                 }
                 UI.renderClocks(todayMarket, perfMarket);
@@ -470,7 +638,7 @@ const App = (function () {
                 perfMarket = gotoPerf.getAttribute('data-goto-perf');
                 UI.switchPage('perf');
                 UI.renderTabs('perf', perfMarket);
-                UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                renderPerfView();
                 UI.$('perf-title').textContent = '业绩 · ' + Baskets.getMarket(perfMarket).name;
                 return;
             }
@@ -485,11 +653,13 @@ const App = (function () {
                 return;
             }
 
+            if (e.target.closest('.industry-spark-wrap')) return;
+
             const sectorCard = e.target.closest('.industry-card');
             if (sectorCard && sectorCard.closest('#perf-content')) {
                 const id = sectorCard.getAttribute('data-sector');
                 UI.toggleSector(perfMarket, id);
-                UI.renderPerf(perfMarket, payloadOf(perfMarket));
+                renderPerfView();
             }
         });
     }
@@ -695,6 +865,7 @@ const App = (function () {
         bindWatch();
         bindModals();
         bindSettingsActions();
+        UI.bindTrendInteractions();
 
         UI.renderDateButtons('今天', false);
 

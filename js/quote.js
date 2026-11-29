@@ -90,7 +90,22 @@ const Quote = (function () {
         }
     }
 
-    function fetchBatch(codes) {
+    function retryFetch(make, attempts, delays) {
+        let tries = 0;
+        function attempt() {
+            return make().catch(function (err) {
+                tries++;
+                if (tries >= attempts) throw err;
+                const wait = delays[Math.min(tries - 1, delays.length - 1)];
+                return new Promise(function (resolve) {
+                    setTimeout(resolve, wait);
+                }).then(attempt);
+            });
+        }
+        return attempt();
+    }
+
+    function fetchBatchOnce(codes) {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timer = setTimeout(function () {
             if (controller) controller.abort();
@@ -118,6 +133,12 @@ const Quote = (function () {
                 clearTimeout(timer);
                 throw err;
             });
+    }
+
+    function fetchBatch(codes) {
+        return retryFetch(function () {
+            return fetchBatchOnce(codes);
+        }, 3, [300, 900]);
     }
 
     function fetchAll(codes) {
@@ -213,7 +234,7 @@ const Quote = (function () {
         return next();
     }
 
-    function fetchHistRaw(sym, count) {
+    function fetchHistRawOnce(sym, count) {
         const isUs = /^us/.test(sym);
         const api = isUs ? 'usfqkline' : 'kline';
         const tail = isUs ? '/get?param=' + sym + ',day,,,' + (count || 120) + ',qfq' : '/kline?param=' + sym + ',day,,,' + (count || 120);
@@ -230,10 +251,18 @@ const Quote = (function () {
                 clearTimeout(timer);
                 return histRows(json, sym);
             })
-            .catch(function () {
+            .catch(function (err) {
                 clearTimeout(timer);
-                return null;
+                throw err;
             });
+    }
+
+    function fetchHistRaw(sym, count) {
+        return retryFetch(function () {
+            return fetchHistRawOnce(sym, count);
+        }, 3, [400, 1000]).catch(function () {
+            return null;
+        });
     }
 
     function fetchHistory(code, count) {
